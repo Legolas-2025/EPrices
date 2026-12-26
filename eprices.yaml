@@ -1,8 +1,72 @@
 # =============================================================================
-# ESPHome: EPrices v1.4.1
+# ESPHome: EPrices v1.5.1
 #
 # Electricity price data provided by Energy-Charts (https://energy-charts.info)
 # under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+#
+# v1.5.1 tomorrow-anchor fix (2026-12-26):
+# - Fixes a one-hour offset in the four "Tomorrow" current/next sensors
+#   (Tomorrow Current Price, Tomorrow Next Price, Tomorrow Current Hourly
+#   Price, Tomorrow Next Hourly Price). They resolved the anchor to one
+#   hour later than the requested local time, so at 18:11 local the device
+#   published the 19:00 slot instead of the 18:00 slot.
+# - Root cause: the v1.3.0 anchor used mktime() with tm_isdst = -1. On
+#   ESP-IDF that call lands one hour ahead of the requested local time.
+#   This was NOT introduced by v1.5.0 - the v1.5.0 fallback writes exactly
+#   the timestamps the primary would have written, and today's sensors
+#   (which use the epoch directly) were always correct.
+# - The anchor is now computed once per 15-minute tick by the new
+#   update_tomorrow_anchor script and read from the new global
+#   tomorrow_anchor_ts. The computation never calls mktime(): it derives
+#   the UTC offset from localtime_r() and verifies the candidate by
+#   round-tripping it back through localtime_r(). Three candidate offsets
+#   (current, -1 h, +1 h) cover both DST transitions, and a local time
+#   that does not exist (spring-forward gap) falls back to the clock-jump
+#   moment.
+# - Also silences the harmless ESPHome warning "Script 'fallback_fetch_script'
+#   is already running!" by checking the in-progress flag before starting a
+#   fallback fetch.
+# - No new sensors, no entity ID changes, no secrets changes, no NVS changes.
+#   eprices_nvs.h is UNCHANGED.
+#
+# v1.5.0 fallback price source (2026-12-26):
+# - The primary Energy-Charts API goes offline for long stretches (HTTP 503
+#   for days at a time around holidays). While it was down the device had no
+#   price data at all and every downstream HA automation stalled.
+# - This release adds an automatic FALLBACK source:
+#     https://spot.56k.guru/api/v2/hass?currency=EUR&area=<bidding zone>
+#   The fallback is consulted ONLY when the primary fails, so the primary
+#   always wins whenever it is reachable.
+# - The fallback answers with yesterday + today + tomorrow in ONE response at
+#   15-minute resolution (96 points per day, ~14 kB total).
+# - Two differences from the primary payload that the parser handles:
+#     1. prices are already in EUR/kWh - Energy-Charts returns EUR/MWh, so
+#        the fallback path does NOT divide by 1000;
+#     2. timestamps are ISO-8601 UTC ("2026-12-26T14:15:00.000Z") instead of
+#        "unix_seconds", so they are converted with a timezone-independent
+#        UTC-to-epoch routine (no DST drift).
+# - The "area" parameter uses the same bidding-zone codes as Energy-Charts
+#   (SI, AT, DE-LU, HR, FI, ...), so it is reused from eprices_country_bzn
+#   unless fallback_area_value is set to a concrete code.
+# - New behaviour:
+#     * after_today_fetch / after_tomorrow_fetch trigger the fallback
+#       whenever the primary produced no data;
+#     * a new hourly :40 trigger refreshes from the fallback while the
+#       primary is known to be down, so prices never go stale and tomorrow
+#       prices are still picked up after the day-ahead auction is published
+#       around 13:00;
+#     * fallback entries are routed into the existing price vectors by LOCAL
+#       calendar day, so the regular recompute / NVS / sensor path is reused
+#       unchanged - no new price logic, no new price entity IDs;
+#     * the fallback never replaces a complete day with a partial one (a day
+#       with fewer than 90 points only fills a slot that is still empty).
+# - New diagnostics: "Fallback Status" (text) and "Fallback Fetch Attempts"
+#   (counter). The existing "Last Update Source" sensor now reports
+#   "fallback_spot56k" when the data came from the fallback.
+# - No new secrets are required. The three new knobs are plain substitutions
+#   in this file (fallback_enabled_value / fallback_area_value /
+#   fallback_currency_value) and can be switched to !secret if preferred.
+# - No changes to the NVS layout: eprices_nvs.h is UNCHANGED.
 #
 # v1.4.1 ESP32 framework optimization (2026-10-11):
 # - esp32 > framework > advanced was added with two ESP-IDF options:
@@ -247,6 +311,17 @@ substitutions:
   prov_fee_value:       !secret eprices_prov_fee
   vat_rate_value:       !secret eprices_vat_rate
   neg_prov_fee_value:   !secret eprices_neg_prov_fee
+  # v1.5.0 fallback source knobs. Plain values on purpose - no new secret is
+  # required, so upgrading the firmware cannot break the build. To drive them
+  # from secrets.yaml instead, replace the value with !secret and add the
+  # matching key to your secrets.yaml:
+  #   fallback_enabled_value: !secret eprices_fallback_enabled
+  #   fallback_area_value:    !secret eprices_fallback_area
+  #   fallback_currency_value: !secret eprices_fallback_currency
+  # "auto" for the area means: use the same bidding zone as the primary.
+  fallback_enabled_value:  "true"
+  fallback_area_value:     "auto"
+  fallback_currency_value: "EUR"
 
 esphome:
   name: eprices
@@ -399,6 +474,7 @@ time:
       - minutes: /15
         seconds: 3
         then:
+          - script.execute: update_tomorrow_anchor
           - component.update: tomorrow_current_price
           - component.update: tomorrow_next_price
           - component.update: tomorrow_current_hourly_price
@@ -540,6 +616,26 @@ time:
               id(need_today_update) = true;
 
       # =============================================================================
+      # =============================================================================
+      # v1.5.0 FALLBACK REFRESH (hourly while the primary source is down)
+      # =============================================================================
+      # When the primary Energy-Charts API is unreachable the device keeps
+      # refreshing from the fallback source instead, so the published prices
+      # never go stale and tomorrow prices are still picked up after the
+      # day-ahead auction has been published around 13:00.
+      - seconds: 20
+        minutes: 40
+        hours: /1
+        then:
+          - lambda: |-
+              if (!id(fallback_enabled)) return;
+              if (id(primary_ok)) return;            // primary healthy - normal schedule applies
+              if (id(is_updating_today)) return;
+              if (id(is_updating_tomorrow)) return;
+              if (id(fallback_in_progress)) return;
+              ESP_LOGW("eprices", "fallback: hourly refresh (primary is down)");
+              if (!id(fallback_in_progress)) id(fallback_fetch_script).execute();
+
       # AUTO TOMORROW FETCH SCHEDULER
       #
       # Scheduled attempts (12 total, counted by tomorrow_retry_count):
@@ -797,6 +893,60 @@ globals:
     type: std::string
     initial_value: '"${country_bzn_value}"'
 
+  # --- v1.5.0: fallback price source (spot.56k.guru) ---
+  - id: fallback_enabled
+    type: bool
+    restore_value: false
+    initial_value: '${fallback_enabled_value}'
+  - id: fallback_area
+    type: std::string
+    restore_value: false
+    initial_value: '"${fallback_area_value}"'
+  - id: fallback_currency
+    type: std::string
+    restore_value: false
+    initial_value: '"${fallback_currency_value}"'
+  - id: fallback_url
+    type: std::string
+    restore_value: false
+    initial_value: ''
+  # Set to false as soon as a primary (Energy-Charts) fetch fails and back to
+  # true when one succeeds. While it is false the hourly :40 trigger keeps
+  # refreshing from the fallback source.
+  - id: primary_ok
+    type: bool
+    restore_value: false
+    initial_value: 'true'
+
+  # --- v1.5.1: "same local time tomorrow" anchor ---------------------------
+  # Epoch of the local wall-clock time tomorrow, computed once by the
+  # update_tomorrow_anchor script and read by the four Tomorrow current/next
+  # sensors and by the Tomorrow Current Price Status.
+  - id: tomorrow_anchor_ts
+    type: int64_t
+    restore_value: false
+    initial_value: '0'
+  - id: fallback_in_progress
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: fallback_fetch_count
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: fallback_last_attempt
+    type: time_t
+    restore_value: false
+    initial_value: '0'
+  - id: fallback_last_success
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: fallback_status_message
+    type: std::string
+    restore_value: false
+    initial_value: '"Idle"'
+
   # --- Provider fee and VAT rate (wired from secrets via substitutions) ---
   - id: prov_fee
     type: double
@@ -971,15 +1121,12 @@ sensor:
     icon: "mdi:currency-eur"
     lambda: |-
       if (id(tomorrow_entry_count) == 0) return NAN;
-      // v1.3.0: compute "same local time tomorrow" via calendar-day increment
-      // so the anchor is correct on DST transition nights (+86400 UTC is wrong
-      // on spring-forward night where the local day is only 23 h long).
-      time_t now_t = (time_t)id(ha_time).now().timestamp;
-      struct tm tmr_lkp;
-      localtime_r(&now_t, &tmr_lkp);
-      tmr_lkp.tm_mday += 1;
-      tmr_lkp.tm_isdst = -1;
-      int64_t ts = (int64_t)mktime(&tmr_lkp);
+      // v1.5.1: the "same local time tomorrow" anchor is computed once by
+      // update_tomorrow_anchor and refreshed every 15 minutes, so it always
+      // falls inside the current 15-minute slot. It no longer relies on
+      // mktime(), which lands one hour ahead of the requested local time.
+      int64_t ts = id(tomorrow_anchor_ts);
+      if (ts <= 0) return NAN;
       int idx = -1;
       for (int j = id(tomorrow_entry_count) - 1; j >= 0; --j)
         if (id(price_timestamps_tomorrow)[j] <= ts) { idx = j; break; }
@@ -993,15 +1140,12 @@ sensor:
     icon: "mdi:arrow-right-circle"
     lambda: |-
       if (id(tomorrow_entry_count) == 0) return NAN;
-      // v1.3.0: compute "same local time tomorrow" via calendar-day increment
-      // so the anchor is correct on DST transition nights (+86400 UTC is wrong
-      // on spring-forward night where the local day is only 23 h long).
-      time_t now_t = (time_t)id(ha_time).now().timestamp;
-      struct tm tmr_lkp;
-      localtime_r(&now_t, &tmr_lkp);
-      tmr_lkp.tm_mday += 1;
-      tmr_lkp.tm_isdst = -1;
-      int64_t ts = (int64_t)mktime(&tmr_lkp);
+      // v1.5.1: the "same local time tomorrow" anchor is computed once by
+      // update_tomorrow_anchor and refreshed every 15 minutes, so it always
+      // falls inside the current 15-minute slot. It no longer relies on
+      // mktime(), which lands one hour ahead of the requested local time.
+      int64_t ts = id(tomorrow_anchor_ts);
+      if (ts <= 0) return NAN;
       int idx = -1;
       for (int j = id(tomorrow_entry_count) - 1; j >= 0; --j)
         if (id(price_timestamps_tomorrow)[j] <= ts) { idx = j + 1; break; }
@@ -1036,15 +1180,12 @@ sensor:
     icon: "mdi:chart-line"
     lambda: |-
       if (id(tomorrow_entry_count) == 0) return NAN;
-      // v1.3.0: compute "same local time tomorrow" via calendar-day increment
-      // so the anchor is correct on DST transition nights (+86400 UTC is wrong
-      // on spring-forward night where the local day is only 23 h long).
-      time_t now_t = (time_t)id(ha_time).now().timestamp;
-      struct tm tmr_lkp;
-      localtime_r(&now_t, &tmr_lkp);
-      tmr_lkp.tm_mday += 1;
-      tmr_lkp.tm_isdst = -1;
-      int64_t ts = (int64_t)mktime(&tmr_lkp);
+      // v1.5.1: the "same local time tomorrow" anchor is computed once by
+      // update_tomorrow_anchor and refreshed every 15 minutes, so it always
+      // falls inside the current 15-minute slot. It no longer relies on
+      // mktime(), which lands one hour ahead of the requested local time.
+      int64_t ts = id(tomorrow_anchor_ts);
+      if (ts <= 0) return NAN;
       int idx = -1;
       for (int j = id(tomorrow_entry_count) - 1; j >= 0; --j)
         if (id(price_timestamps_tomorrow)[j] <= ts) { idx = j; break; }
@@ -1072,15 +1213,12 @@ sensor:
     icon: "mdi:arrow-right-circle-outline"
     lambda: |-
       if (id(tomorrow_entry_count) == 0) return NAN;
-      // v1.3.0: compute "same local time tomorrow" via calendar-day increment
-      // so the anchor is correct on DST transition nights (+86400 UTC is wrong
-      // on spring-forward night where the local day is only 23 h long).
-      time_t now_t = (time_t)id(ha_time).now().timestamp;
-      struct tm tmr_lkp;
-      localtime_r(&now_t, &tmr_lkp);
-      tmr_lkp.tm_mday += 1;
-      tmr_lkp.tm_isdst = -1;
-      int64_t ts = (int64_t)mktime(&tmr_lkp);
+      // v1.5.1: the "same local time tomorrow" anchor is computed once by
+      // update_tomorrow_anchor and refreshed every 15 minutes, so it always
+      // falls inside the current 15-minute slot. It no longer relies on
+      // mktime(), which lands one hour ahead of the requested local time.
+      int64_t ts = id(tomorrow_anchor_ts);
+      if (ts <= 0) return NAN;
       int idx = -1;
       for (int j = id(tomorrow_entry_count) - 1; j >= 0; --j)
         if (id(price_timestamps_tomorrow)[j] <= ts) { idx = j; break; }
@@ -1482,6 +1620,24 @@ text_sensor:
     entity_category: "diagnostic"
     update_interval: never
 
+  - platform: template
+    name: "Fallback Status"
+    id: fallback_status
+    icon: "mdi:shield-check"
+    entity_category: "diagnostic"
+    lambda: "return id(fallback_status_message);"
+
+  - platform: template
+    name: "Fallback Fetch Attempts"
+    id: fallback_fetch_attempts
+    icon: "mdi:counter"
+    entity_category: "diagnostic"
+    update_interval: never
+    lambda: |-
+      char buf[12];
+      snprintf(buf, sizeof(buf), "%d", id(fallback_fetch_count));
+      return std::string(buf);
+
 # =============================================================================
 # BUTTONS
 # =============================================================================
@@ -1666,6 +1822,91 @@ script:
   # ---------------------------------------------------------------------------
   # JSON PARSER – TODAY
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # v1.5.1 - "SAME LOCAL TIME TOMORROW" ANCHOR
+  # ---------------------------------------------------------------------------
+  # Computes the epoch of "the same local wall-clock time tomorrow" and
+  # stores it in tomorrow_anchor_ts. The four Tomorrow current/next sensors
+  # and the Tomorrow Current Price Status all read that single value.
+  #
+  # v1.5.0 derived this anchor with mktime() and tm_isdst = -1. On ESP-IDF
+  # that call lands one hour ahead of the requested local time - measured on
+  # device: at 18:11 local "Tomorrow Current Price" published the 19:00 slot
+  # instead of the 18:00 slot, and "Tomorrow Current Hourly Price" published
+  # hour 19 instead of hour 18.
+  #
+  # This version never calls mktime(). It derives the UTC offset from
+  # localtime_r() - which is exact - and verifies the result by round-tripping
+  # the candidate back through localtime_r(). Three candidate offsets are
+  # tried (the current one and +/- 1 h) so both DST transitions are covered,
+  # and a local time that does not exist (the spring-forward gap) falls back
+  # to the clock-jump moment.
+  # ---------------------------------------------------------------------------
+  - id: update_tomorrow_anchor
+    then:
+      - lambda: |-
+          if (!id(ha_time).now().is_valid()) {
+            id(tomorrow_anchor_ts) = 0;
+            return;
+          }
+          time_t now_t = (time_t)id(ha_time).now().timestamp;
+          struct tm t;
+          localtime_r(&now_t, &t);
+
+          // Days since 1970-01-01 for today's local calendar date.
+          auto days_from_civil = [](int64_t yy, unsigned mm, unsigned dd) -> int64_t {
+            yy -= (mm <= 2);
+            const int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+            const unsigned yoe = (unsigned)(yy - era * 400);
+            const unsigned doy = (153 * (mm + (mm > 2 ? -3 : 9)) + 2) / 5 + dd - 1;
+            const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            return era * 146097 + (int64_t)doe - 719468;
+          };
+
+          const int64_t day_num = days_from_civil((int64_t)t.tm_year + 1900,
+                                                  (unsigned)t.tm_mon + 1,
+                                                  (unsigned)t.tm_mday);
+          const int64_t tod = (int64_t)t.tm_hour * 3600 + (int64_t)t.tm_min * 60 + t.tm_sec;
+          // Today's local wall clock expressed as if it were UTC, and the
+          // UTC offset currently in effect (seconds east of UTC).
+          const int64_t wall_as_utc = day_num * 86400 + tod;
+          const int64_t off_now = wall_as_utc - (int64_t)now_t;
+          // Target: the same wall-clock time, one calendar day later.
+          const int64_t target_wall = (day_num + 1) * 86400 + tod;
+
+          const int64_t cands[3] = {off_now, off_now - 3600, off_now + 3600};
+          int64_t anchor = 0;
+          bool found = false;
+          for (int i = 0; i < 3; i++) {
+            int64_t a = target_wall - cands[i];
+            time_t at = (time_t)a;
+            struct tm chk;
+            localtime_r(&at, &chk);
+            if (chk.tm_hour == t.tm_hour && chk.tm_min == t.tm_min && chk.tm_sec == t.tm_sec &&
+                days_from_civil((int64_t)chk.tm_year + 1900,
+                                (unsigned)chk.tm_mon + 1,
+                                (unsigned)chk.tm_mday) == day_num + 1) {
+              anchor = a;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            // The target local time does not exist (spring-forward gap).
+            // Take the candidate whose local hour is closest to the request.
+            int best_diff = 100;
+            for (int i = 0; i < 3; i++) {
+              int64_t a = target_wall - cands[i];
+              time_t at = (time_t)a;
+              struct tm chk;
+              localtime_r(&at, &chk);
+              int diff = (int)chk.tm_hour - (int)t.tm_hour;
+              if (diff < 0) diff = -diff;
+              if (diff < best_diff) { best_diff = diff; anchor = a; }
+            }
+          }
+          id(tomorrow_anchor_ts) = anchor;
+
   - id: parse_energy_charts_today_script
     parameters:
       raw_body: string
@@ -2096,6 +2337,7 @@ script:
   # ---------------------------------------------------------------------------
   - id: recompute_tomorrow
     then:
+      - script.execute: update_tomorrow_anchor
       - lambda: |-
           int n = id(tomorrow_entry_count);
           if (n == 0) { ESP_LOGW("eprices", "recompute_tomorrow: no entries"); return; }
@@ -2256,14 +2498,9 @@ script:
           // Set Tomorrow Current Price Status consistently (like recompute_today)
           // "Current" for tomorrow = tomorrow at the same local time (now + 86400s)
           // -------------------------------------------------------------------
-          // v1.3.0 follow-up: calendar-day increment instead of +86400 UTC,
-          // matching the four Tomorrow sensor lambdas (DST transition nights).
-          time_t anchor_t = (time_t)id(ha_time).now().timestamp;
-          struct tm anchor_tm;
-          localtime_r(&anchor_t, &anchor_tm);
-          anchor_tm.tm_mday += 1;
-          anchor_tm.tm_isdst = -1;
-          int64_t ts_now_tomorrow = (int64_t)mktime(&anchor_tm);
+          // v1.5.1: the same anchor the four Tomorrow sensors use - one value,
+          // one calculation, no mktime() DST guess.
+          int64_t ts_now_tomorrow = id(tomorrow_anchor_ts);
           int cur = -1;
           for (int j = n - 1; j >= 0; --j)
             if (id(price_timestamps_tomorrow)[j] <= ts_now_tomorrow) { cur = j; break; }
@@ -2404,6 +2641,7 @@ script:
             char m[50]; snprintf(m, sizeof(m), "Success (%d pts)", id(today_entry_count));
             id(update_status_message) = std::string(m);
             id(last_update_success) = true;
+            id(primary_ok) = true;
             id(last_update_source).publish_state("HTTP_today");
 
             // Stamp API fetch time
@@ -2441,6 +2679,15 @@ script:
                 id(need_today_update) = true;
               }
             }
+
+            // v1.5.0: the primary source produced no data at all - fail over
+            // to the fallback source (spot.56k.guru). The fallback is only
+            // consulted when the primary fails, so the primary always wins
+            // whenever it is reachable.
+            id(primary_ok) = false;
+            // v1.5.1: skip when a fallback fetch is already in flight, so
+            // ESPHome does not log "script is already running".
+            if (!id(fallback_in_progress)) id(fallback_fetch_script).execute();
           }
 
           id(today_price_update_status).update();
@@ -2524,6 +2771,7 @@ script:
             char m[50]; snprintf(m, sizeof(m), "Success (%d pts)", id(tomorrow_entry_count));
             id(tomorrow_update_status_message) = std::string(m);
             id(tomorrow_last_update_success) = true;
+            id(primary_ok) = true;
             id(tomorrow_last_successful_update) = id(ha_time).now().timestamp;
 
             // Stamp API fetch time
@@ -2538,6 +2786,13 @@ script:
             id(tomorrow_last_update_success) = false;
             id(tomorrow_update_status_message) = "No data points parsed";
             ESP_LOGW("eprices", "after_tomorrow_fetch: no entries after parse");
+
+            // v1.5.0: the primary source produced no data - fail over to the
+            // fallback source (spot.56k.guru).
+            id(primary_ok) = false;
+            // v1.5.1: skip when a fallback fetch is already in flight, so
+            // ESPHome does not log "script is already running".
+            if (!id(fallback_in_progress)) id(fallback_fetch_script).execute();
           }
           id(tomorrow_price_update_status).update();
           id(tomorrow_price_status_message).update();
@@ -2548,6 +2803,336 @@ script:
           id(tomorrow_max_hourly_price_time).update();
           id(tomorrow_min_hourly_price_time).update();
           id(is_updating_tomorrow) = false;
+
+  # ---------------------------------------------------------------------------
+  # v1.5.0 - FALLBACK PRICE SOURCE (spot.56k.guru)
+  # ---------------------------------------------------------------------------
+  # Consulted automatically whenever the primary Energy-Charts API fails
+  # (HTTP 5xx, empty body, or nothing parsable). The primary always wins
+  # whenever it is reachable.
+  #
+  # Endpoint:
+  #   https://spot.56k.guru/api/v2/hass?currency=EUR&area=<bidding zone>
+  #   - serves yesterday + today + tomorrow in ONE response
+  #   - 15-minute resolution, 96 points per day (~14 kB in total)
+  #   - prices are already in EUR/kWh (Energy-Charts returns EUR/MWh)
+  #   - timestamps are ISO-8601 UTC ("2026-12-26T14:15:00.000Z")
+  #
+  # The area code uses the same bidding-zone names as Energy-Charts
+  # (SI, AT, DE-LU, HR, FI, ...) so it is taken from eprices_country_bzn
+  # unless fallback_area_value is set to a concrete code.
+  # ---------------------------------------------------------------------------
+  - id: fallback_fetch_script
+    then:
+      - lambda: |-
+          if (!id(fallback_enabled)) {
+            ESP_LOGW("eprices", "fallback: disabled in configuration");
+            return;
+          }
+          if (id(fallback_in_progress)) {
+            ESP_LOGW("eprices", "fallback: fetch already in progress, skip");
+            return;
+          }
+          // Cooldown - never hit the fallback API more than once a minute.
+          time_t now_ts = (time_t)id(ha_time).now().timestamp;
+          if (id(fallback_last_attempt) > 0 && (now_ts - id(fallback_last_attempt)) < 60) {
+            ESP_LOGW("eprices", "fallback: cooldown active, skip");
+            return;
+          }
+          id(fallback_in_progress) = true;
+          id(fallback_last_attempt) = now_ts;
+          id(fallback_fetch_count)++;
+          { char buf[12]; snprintf(buf, sizeof(buf), "%d", id(fallback_fetch_count)); id(fallback_fetch_attempts).publish_state(buf); }
+
+          std::string area = id(fallback_area);
+          if (area.empty() || area == "auto") area = id(country_bzn);
+
+          char url[200];
+          snprintf(url, sizeof(url),
+                   "https://spot.56k.guru/api/v2/hass?currency=%s&area=%s",
+                   id(fallback_currency).c_str(), area.c_str());
+          id(fallback_url) = std::string(url);
+          ESP_LOGW("eprices", "fallback: fetching %s", url);
+      - http_request.get:
+          url: !lambda "return id(fallback_url);"
+          capture_response: true
+          # The fallback answers with ~14 kB (3 days x 96 x 15-min points).
+          # 16 kB would be uncomfortably tight, so allow 32 kB here.
+          max_response_buffer_size: 32768
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    char m[40]; snprintf(m, sizeof(m), "Fallback HTTP error %d", response->status_code);
+                    id(fallback_status_message) = std::string(m);
+                    id(fallback_last_success) = false;
+                    id(fallback_in_progress) = false;
+                    ESP_LOGW("eprices", "fallback: %s", m);
+                    return;
+                  }
+                  if (body.empty()) {
+                    id(fallback_status_message) = std::string("Fallback empty body");
+                    id(fallback_last_success) = false;
+                    id(fallback_in_progress) = false;
+                    ESP_LOGW("eprices", "fallback: empty body");
+                    return;
+                  }
+                  ESP_LOGW("eprices", "fallback: body len=%d", (int)body.size());
+                  id(parse_fallback_script).execute(body);
+          on_error:
+            then:
+              - lambda: |-
+                  id(fallback_status_message) = std::string("Fallback connection error");
+                  id(fallback_last_success) = false;
+                  id(fallback_in_progress) = false;
+                  ESP_LOGW("eprices", "fallback: connection error");
+
+  # ---------------------------------------------------------------------------
+  # v1.5.0 - FALLBACK JSON PARSER
+  # ---------------------------------------------------------------------------
+  # Parses the spot.56k.guru payload and routes the entries into the existing
+  # today/tomorrow price vectors by LOCAL calendar day, so every downstream
+  # step (recompute, NVS save, sensors) is the unchanged existing path.
+  # ---------------------------------------------------------------------------
+  - id: parse_fallback_script
+    parameters:
+      raw_body: string
+    then:
+      - lambda: |-
+          const double MULT_POS = (1.0 + id(prov_fee))     * (1.0 + id(vat_rate));
+          const double MULT_NEG = (1.0 - id(neg_prov_fee)) * (1.0 + id(vat_rate));
+
+          // --- the local days we are interested in ------------------------
+          auto now = id(ha_time).now();
+          char today_buf[34];
+          snprintf(today_buf, sizeof(today_buf), "%04d%02d%02d",
+                   now.year, now.month, now.day_of_month);
+
+          time_t now_t = (time_t)now.timestamp;
+          struct tm tmr_tm;
+          localtime_r(&now_t, &tmr_tm);
+          tmr_tm.tm_mday += 1;
+          tmr_tm.tm_hour = 12;
+          tmr_tm.tm_isdst = -1;
+          mktime(&tmr_tm);
+          char tmr_buf[34];
+          snprintf(tmr_buf, sizeof(tmr_buf), "%04d%02d%02d",
+                   tmr_tm.tm_year + 1900, tmr_tm.tm_mon + 1, tmr_tm.tm_mday);
+
+          // --- scratch buffers ---------------------------------------------
+          std::vector<int64_t> ts_today;
+          std::vector<float>   val_today;
+          std::vector<int64_t> ts_tmr;
+          std::vector<float>   val_tmr;
+          ts_today.reserve(112); val_today.reserve(112);
+          ts_tmr.reserve(112);   val_tmr.reserve(112);
+
+          // Days since 1970-01-01 for a UTC calendar date. Timezone
+          // independent and DST-proof, unlike adding a fixed 86400 s.
+          auto days_from_civil = [](int64_t y, unsigned m, unsigned d) -> int64_t {
+            y -= (m <= 2);
+            const int64_t era = (y >= 0 ? y : y - 399) / 400;
+            const unsigned yoe = (unsigned)(y - era * 400);
+            const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+            const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            return era * 146097 + (int64_t)doe - 719468;
+          };
+
+          // Read the value that follows a colon. Handles both "0.13" (a
+          // JSON string) and 0.13 (a bare number) and stops at the next
+          // structural character.
+          auto value_after_colon = [](const std::string &s, size_t colon) -> std::string {
+            size_t i = colon + 1;
+            while (i < s.size() && (s[i] == ' ' || s[i] == '"')) i++;
+            std::string out;
+            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+                   s[i] != '"' && s[i] != ' ') {
+              out += s[i];
+              i++;
+            }
+            return out;
+          };
+
+          // --- scan the {"st":"...","p":"..."} entries ----------------------
+          size_t pos = 0;
+          int    matched = 0;
+          while (pos < raw_body.size()) {
+            size_t k = raw_body.find("\"st\"", pos);
+            if (k == std::string::npos) break;
+            size_t colon = raw_body.find(':', k + 4);
+            if (colon == std::string::npos) break;
+            std::string ts_str = value_after_colon(raw_body, colon);
+            if (ts_str.size() < 19) { pos = colon + 1; continue; }
+
+            size_t kp = raw_body.find("\"p\"", colon);
+            if (kp == std::string::npos) break;
+            size_t pcolon = raw_body.find(':', kp + 3);
+            if (pcolon == std::string::npos) break;
+            std::string p_str = value_after_colon(raw_body, pcolon);
+            pos = pcolon + 1;
+
+            const std::string &t = ts_str;
+            if (t[4] != '-' || t[7] != '-' || t[10] != 'T' ||
+                t[13] != ':' || t[16] != ':') {
+              ESP_LOGW("eprices", "fallback parse: unexpected timestamp format");
+              continue;
+            }
+            int y  = (t[0]-'0')*1000 + (t[1]-'0')*100 + (t[2]-'0')*10 + (t[3]-'0');
+            int mo = (t[5]-'0')*10 + (t[6]-'0');
+            int d  = (t[8]-'0')*10 + (t[9]-'0');
+            int hh = (t[11]-'0')*10 + (t[12]-'0');
+            int mi = (t[14]-'0')*10 + (t[15]-'0');
+            int se = (t[17]-'0')*10 + (t[18]-'0');
+            if (mo < 1 || mo > 12 || d < 1 || d > 31 ||
+                hh > 23 || mi > 59 || se > 60) {
+              ESP_LOGW("eprices", "fallback parse: out-of-range timestamp");
+              continue;
+            }
+            int64_t unix_ts = days_from_civil(y, (unsigned)mo, (unsigned)d) * 86400LL
+                              + hh * 3600LL + mi * 60LL + se;
+
+            char *end = nullptr;
+            double raw_kwh = strtod(p_str.c_str(), &end);
+            if (end == p_str.c_str()) continue;                 // null or unparsable price
+            if (raw_kwh < -1000.0 || raw_kwh > 10000.0) continue;  // sanity guard
+
+            // Route the entry by its LOCAL calendar day.
+            time_t ft = (time_t)unix_ts;
+            struct tm ftm;
+            localtime_r(&ft, &ftm);
+            char dbuf[34];
+            snprintf(dbuf, sizeof(dbuf), "%04d%02d%02d",
+                     ftm.tm_year + 1900, ftm.tm_mon + 1, ftm.tm_mday);
+
+            // The fallback already quotes EUR/kWh - no division by 1000 here.
+            float eur_kwh = (float)(raw_kwh * (raw_kwh >= 0 ? MULT_POS : MULT_NEG));
+            matched++;
+
+            if (strcmp(dbuf, today_buf) == 0) {
+              ts_today.push_back(unix_ts);
+              val_today.push_back(eur_kwh);
+            } else if (strcmp(dbuf, tmr_buf) == 0) {
+              ts_tmr.push_back(unix_ts);
+              val_tmr.push_back(eur_kwh);
+            }
+
+            if (matched % 16 == 0) yield();
+          }
+
+          ESP_LOGW("eprices", "fallback parse: %d entries (today=%d, tomorrow=%d)",
+                   matched, (int)ts_today.size(), (int)ts_tmr.size());
+
+          // A full day is 96 points, 92 on spring-forward and 100 on
+          // fall-back. Below 90 the day counts as partial and only fills a
+          // slot that is still empty, so a complete day is never replaced by
+          // a half-published one.
+          const size_t COMPLETE = 90;
+
+          bool today_ok = false;
+          if (!ts_today.empty() && (ts_today.size() >= COMPLETE || id(today_entry_count) == 0)) {
+            id(price_timestamps_today) = ts_today;
+            id(price_values_today) = val_today;
+            id(today_entry_count) = (int)ts_today.size();
+            id(today_date_str) = std::string(today_buf);
+            today_ok = true;
+          } else if (!ts_today.empty()) {
+            ESP_LOGW("eprices", "fallback: today partial (%d pts) - keeping existing data",
+                     (int)ts_today.size());
+          }
+
+          bool tmr_ok = false;
+          if (!ts_tmr.empty() && (ts_tmr.size() >= COMPLETE || id(tomorrow_entry_count) == 0)) {
+            id(price_timestamps_tomorrow) = ts_tmr;
+            id(price_values_tomorrow) = val_tmr;
+            id(tomorrow_entry_count) = (int)ts_tmr.size();
+            id(tomorrow_date_str) = std::string(tmr_buf);
+            tmr_ok = true;
+          } else if (!ts_tmr.empty()) {
+            ESP_LOGW("eprices", "fallback: tomorrow partial (%d pts) - keeping existing data",
+                     (int)ts_tmr.size());
+          }
+
+          // --- apply to today ---------------------------------------------
+          if (today_ok) {
+            id(recompute_today).execute();
+            id(nvs_save_today_script).execute();
+            id(last_update_success) = true;
+            id(update_status_message) = "Fallback OK (spot.56k.guru)";
+            id(last_update_source).publish_state("fallback_spot56k");
+
+            auto nt = id(ha_time).now();
+            char tbuf[32];
+            snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02d %02d:%02d:%02d",
+                     nt.year, nt.month, nt.day_of_month,
+                     nt.hour, nt.minute, nt.second);
+            id(today_last_api_fetch_time) = std::string(tbuf);
+            id(today_last_api_fetch_time_sensor).publish_state(tbuf);
+
+            // The primary retry loop stops here - the hourly fallback
+            // refresh keeps the data current from now on.
+            id(auto_today_retry_active) = false;
+            id(need_today_update) = false;
+
+            id(today_price_update_status).update();
+            id(today_price_status_message).update();
+            id(today_current_price_status).update();
+            id(current_price).update();
+            id(today_current_hourly_price).update();
+            id(today_current_max_hourly_price_percentage).update();
+            id(max_hourly_price_time).update();
+            id(min_hourly_price_time).update();
+          }
+
+          // --- apply to tomorrow ------------------------------------------
+          if (tmr_ok) {
+            id(recompute_tomorrow).execute();
+            id(nvs_save_tomorrow_script).execute();
+            id(tomorrow_update_status_message) = "Fallback OK (spot.56k.guru)";
+            id(tomorrow_last_successful_update) = id(ha_time).now().timestamp;
+
+            auto nt = id(ha_time).now();
+            char tbuf[32];
+            snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02d %02d:%02d:%02d",
+                     nt.year, nt.month, nt.day_of_month,
+                     nt.hour, nt.minute, nt.second);
+            id(tomorrow_last_api_fetch_time) = std::string(tbuf);
+            id(tomorrow_last_api_fetch_time_sensor).publish_state(tbuf);
+
+            // Outside the normal tomorrow window the day-ahead prices for
+            // tomorrow may not be published yet, so the fetch is not marked
+            // as successful - the 13:25 window retry then refreshes it.
+            auto t = id(ha_time).now();
+            bool in_window = (t.hour > 13 && t.hour < 23) ||
+                             (t.hour == 13 && t.minute >= 20) ||
+                             (t.hour == 23 && t.minute <= 50);
+            if (in_window) {
+              id(tomorrow_last_update_success) = true;
+            }
+
+            id(tomorrow_price_update_status).update();
+            id(tomorrow_price_status_message).update();
+            id(tomorrow_current_price_status).update();
+            id(tomorrow_current_price).update();
+            id(tomorrow_current_hourly_price).update();
+            id(tomorrow_current_max_hourly_price_percentage).update();
+            id(tomorrow_max_hourly_price_time).update();
+            id(tomorrow_min_hourly_price_time).update();
+          }
+
+          if (today_ok || tmr_ok) {
+            id(fallback_last_success) = true;
+            char m[64];
+            snprintf(m, sizeof(m), "OK (today %d / tmr %d)",
+                     (int)id(today_entry_count), (int)id(tomorrow_entry_count));
+            id(fallback_status_message) = std::string(m);
+          } else {
+            id(fallback_last_success) = false;
+            id(fallback_status_message) = std::string("No usable data");
+            ESP_LOGW("eprices", "fallback: response held no data for today or tomorrow");
+          }
+
+          // The whole fetch-and-parse cycle is done.
+          id(fallback_in_progress) = false;
 
   # ---------------------------------------------------------------------------
   # BOOT RECOVERY – TODAY
