@@ -1,5 +1,125 @@
 # EPrices – Version History
 
+## v1.5.1 — 2026-12-26
+
+Bug-fix release. Fixes a one-hour offset in the four "Tomorrow" current/next
+sensors. The anchor was derived with `mktime()` and `tm_isdst = -1`; on
+ESP-IDF that call lands one hour ahead of the requested local time, so at
+18:11 local the device published the 19:00 slot instead of the 18:00 slot.
+
+**`eprices_nvs.h` requires no update when migrating from v1.5.0 to v1.5.1** —
+the helper file is unchanged, the NVS namespace, keys and array layout are
+untouched, and all stored price data carries over through the OTA.
+
+### The new anchor
+
+The anchor is now computed once per 15-minute tick by the new
+`update_tomorrow_anchor` script and read from the new global
+`tomorrow_anchor_ts`. It never calls `mktime()`:
+
+1. read the current local wall clock with `localtime_r()`,
+2. derive the UTC offset that is actually in effect,
+3. compute the target wall-clock time one calendar day later,
+4. convert it back to an epoch,
+5. **verify** by converting that epoch through `localtime_r()` again and
+   checking that it lands on exactly the requested local time.
+
+Three candidate offsets are tried (the current one and +/- 1 h), so both DST
+transitions are covered. A local time that does not exist (the spring-forward
+gap) falls back to the clock-jump moment; the ambiguous fall-back hour prefers
+the offset currently in effect. Year and month rollover are handled by a
+continuous day counter, not by `tm_mday` arithmetic.
+
+### Measured build results (v1.5.0 → v1.5.1)
+
+| Region | v1.5.0 | v1.5.1 | Change |
+|---|---|---|---|
+| Flash (total image) | 1,031,339 B (56.2 %) | 1,031,739 B (56.2 %) | +400 B (+0.04 %) |
+| Flash code (.text) | 774,112 B | 774,480 B | +368 B |
+| Flash data (.rodata) | 164,048 B | 164,336 B | +288 B |
+| IRAM used / free | 76,771 / 95,261 B (44.63 %) | 76,771 / 95,261 B (44.63 %) | unchanged |
+| DRAM region | 180,736 B | 180,736 B | unchanged |
+| DRAM used | 55,688 B (30.81 %) | 55,784 B (30.86 %) | +96 B |
+
+Build: ESPHome 2026.9.1, ESP-IDF 5.5.5, `config_hash=0x5f32e17e`,
+`build_time_str=2026-12-26 18:29:33 +0100`. **Zero compiler warnings, zero
+errors.**
+
+### Verified
+
+- `esphome config` passes on ESPHome 2026.9.1 and 2026.11.2.
+- Full firmware compile succeeded with zero warnings and zero errors.
+- The anchor algorithm was verified offline against Europe/Ljubljana for the
+  normal day, the year rollover (31 Dec → 1 Jan), spring-forward (29 Mar),
+  fall-back (25 Oct), the spring-forward gap and the ambiguous fall-back hour.
+  The computed anchor matched the expected local wall-clock time in every case.
+- The in-progress flag is now checked before a fallback fetch is started, which
+  removes the harmless ESPHome warning `Script 'fallback_fetch_script' is
+  already running!`.
+
+## v1.5.0 — 2026-12-26
+
+Reliability release. The primary Energy-Charts API was unreachable for days
+over the holidays (HTTP 503 from 2026-12-25 morning), which left the device
+with no price data and stopped every dependent Home Assistant automation.
+This release adds an automatic failover to a second price source so a primary
+outage no longer means empty sensors.
+
+**`eprices_nvs.h` requires no update when migrating from v1.4.1 to v1.5.0**
+**– the helper file is unchanged, the NVS namespace, keys and array
+layout are untouched, and all stored price data carries over through the OTA.**
+
+### Fallback price source
+
+The device now has two sources:
+
+| | Primary | Fallback |
+||---|---|---|
+| Endpoint | `api.energy-charts.info/price` | `spot.56k.guru/api/v2/hass` |
+| Used when | always tried first | only after the primary failed |
+| Price unit | "€/MWh" | "€/kWh" |
+| Timestamps | `unix_seconds` | ISO-8601 UTC |
+| Coverage | one day per request | yesterday + today + tomorrow in one response |
+
+The primary always wins whenever it is reachable. The fallback response is
+routed into the existing price vectors by **local calendar day**, so the
+recompute, NVS persistence and sensor path are completely unchanged – no new
+price entity IDs, no changed entity IDs, no changed published values.
+
+Three optional substitutions control it (plain values, **no new secret
+required**): `fallback_enabled_value` (`"true"`), `fallback_area_value`
+(`"auto"` – same bidding zone as the primary) and
+`fallback_currency_value` (`"EUR"`).
+
+### Measured build results (v1.4.1 → v1.5.0)
+
+| Region | v1.4.1 | v1.5.0 | Change |
+|---|---|---|---|
+| Flash (total image) | 1,026,067 B (55.9 %) | 1,031,339 B (56.2 %) | +5,272 B (+0.51 %) |
+| IRAM region | 172,032 B | 172,032 B | unchanged |
+| IRAM used / free | 76,771 / 95,261 B (44.63 %) | 76,771 / 95,261 B (44.63 %) | unchanged |
+| DRAM region | 180,736 B | 180,736 B | unchanged |
+| DRAM used | 54,984 B (30.42 %) | 55,688 B (30.81 %) | +704 B |
+
+Build: ESPHome 2026.9.1, ESP-IDF 5.5.5, `config_hash=0xf335eed7`,
+`build_time_str=2026-12-26 17:49:38 +0100`. The build finished with **zero
+compiler warnings and zero errors** – the v1.4.1 warning-free baseline is
+preserved and the new fallback code adds no new ones.
+
+### Verified
+
+- `esphome config` passes on ESPHome 2026.9.1 and 2026.11.2 (baseline and
+  patched side by side, no schema or YAML errors).
+- Full firmware compile succeeded with zero warnings and zero errors.
+- The fallback parser was validated against a live response using the exact
+  scanning algorithm from the firmware: 288 entries → exactly 96 points for
+  today and 96 for tomorrow, and the computed day averages match the API's
+  own `avg_yesterday` / `avg` / `avg_tomorrow` to five decimals – which
+  confirms both the UTC→local routing and the €/kWh unit.
+- Bidding-zone codes `SI`, `AT`, `DE-LU`, `HR` and `FI` confirmed to work on
+  the fallback with the same names Energy-Charts uses.
+
+
 ## v1.4.1 — 2026-10-11
 
 Build-optimization release. Two ESP-IDF advanced framework options were enabled
