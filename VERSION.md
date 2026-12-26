@@ -74,7 +74,7 @@ layout are untouched, and all stored price data carries over through the OTA.**
 The device now has two sources:
 
 | | Primary | Fallback |
-||---|---|---|
+|---|---|---|
 | Endpoint | `api.energy-charts.info/price` | `spot.56k.guru/api/v2/hass` |
 | Used when | always tried first | only after the primary failed |
 | Price unit | "€/MWh" | "€/kWh" |
