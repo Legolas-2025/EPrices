@@ -1,5 +1,133 @@
 # EPrices – Changelog
 
+## v1.5.1 — 2026-12-26
+
+### Fix: one-hour offset in the four "Tomorrow" current/next sensors
+
+`Tomorrow Current Price`, `Tomorrow Next Price`, `Tomorrow Current Hourly
+Price` and `Tomorrow Next Hourly Price` resolved their anchor one hour
+later than the requested local time. Measured on device at 18:11 local:
+
+| Sensor | Published | Correct value |
+|---|---|---|
+| `Tomorrow Current Price` | 0.1545 EUR/kWh (19:00 slot) | 0.1519 EUR/kWh (18:00 slot) |
+| `Tomorrow Current Hourly Price` | 0.1509 EUR/kWh (hour 19) | 0.1494 EUR/kWh (hour 18) |
+
+The device published exactly the values that belong one slot later.
+
+**This was not a v1.5.0 regression.** The v1.3.0 anchor code is byte-identical
+to v1.4.1, and the v1.5.0 fallback writes exactly the timestamps the primary
+would have written - every published value was verified against the live API
+to four decimals, and today's sensors (which use the epoch directly) were
+always correct.
+
+**Root cause:** the anchor was derived with `mktime()` and `tm_isdst = -1`.
+On ESP-IDF that call lands one hour ahead of the requested local time, so the
+lookup selected the next hour's slot.
+
+**Fix:** the anchor is now computed once per 15-minute tick by the new
+`update_tomorrow_anchor` script and read from the new global
+`tomorrow_anchor_ts`. The computation never calls `mktime()`:
+
+1. read the current local wall clock with `localtime_r()`,
+2. derive the UTC offset that is actually in effect,
+3. compute the target wall-clock time one calendar day later,
+4. convert it back to an epoch,
+5. **verify** by converting that epoch through `localtime_r()` again and
+   checking that it lands on exactly the requested local time.
+
+Three candidate offsets are tried (the current one and +/- 1 h), and the one
+that round-trips is used:
+
+| Situation | Handling |
+|---|---|
+| Normal day | current UTC offset, verified by round-trip |
+| Day before / after spring-forward | the +/- 1 h candidate is tried; the one that round-trips wins |
+| Local time does not exist (spring-forward gap) | falls back to the clock-jump moment (03:00) |
+| Local time happens twice (fall-back) | the current offset is preferred, then the other candidate |
+| Year / month rollover | handled by a continuous day counter (no `tm_mday` wraparound) |
+
+Verified against Europe/Ljubljana for 2026: normal day, year rollover
+(31 Dec -> 1 Jan), spring-forward (29 Mar), fall-back (25 Oct), the
+spring-forward gap and the ambiguous fall-back hour. The computed anchor
+always matched the expected local wall-clock time.
+
+**Also in this release:** the harmless ESPHome warning
+`Script 'fallback_fetch_script' is already running!` is gone - the
+in-progress flag is now checked before a fallback fetch is started.
+
+No new sensors, no entity ID changes, no secrets changes, no NVS changes.
+`eprices_nvs.h` is UNCHANGED and requires no update for the v1.5.0 ->
+v1.5.1 migration.
+
+## v1.5.0 — 2026-12-26
+
+### Automatic fallback price source
+
+The primary Energy-Charts API went offline for several days over the holidays
+(HTTP 503 from 2026-12-25 morning, still down on 2026-12-26). With no price
+data the device published empty sensors and every dependent Home Assistant
+automation stalled. This release adds an automatic failover to a second source
+so a primary outage no longer means "no prices at all".
+
+**`eprices_nvs.h` does NOT need updating for the v1.4.1 → v1.5.0 migration.**
+The helper file is unchanged, the NVS namespace `eprices`, its keys and the
+dynamic timestamp/price array layout are untouched, so all stored price data
+survives the OTA unchanged.
+
+#### What changed
+
+| Area | Change |
+|---|---|
+| `substitutions:` | Three new optional knobs: `fallback_enabled_value`, `fallback_area_value`, `fallback_currency_value` — plain values, **no new secret required** |
+| `globals:` | New state for the fallback: `fallback_enabled`, `fallback_area`, `fallback_currency`, `fallback_url`, `primary_ok`, `fallback_in_progress`, `fallback_fetch_count`, `fallback_last_attempt`, `fallback_last_success`, `fallback_status_message` |
+| `script:` | New `fallback_fetch_script` (HTTP fetch + guards) and `parse_fallback_script` (payload parser + day routing) |
+| `after_today_fetch` / `after_tomorrow_fetch` | Trigger the fallback whenever the primary produced no data; set `primary_ok` accordingly |
+| `time:` → `on_time` | New hourly **:40** trigger that refreshes from the fallback while the primary is known to be down |
+| Sensors | New diagnostic `Fallback Status` (text) and `Fallback Fetch Attempts` (counter) |
+| `Last Update Source` | Now also reports `fallback_spot56k` when the data came from the fallback |
+
+#### Behaviour
+
+- **Primary first, always.** The fallback is only contacted after the primary
+  failed. Whenever Energy-Charts is reachable its data is used unchanged.
+- **One response covers three days.** The fallback returns yesterday, today and
+  tomorrow together, so a single successful fetch repairs both days.
+- **Same price pipeline.** Entries are routed into the existing price vectors
+  by *local* calendar day, so recompute, NVS persistence, the JSON sensors and
+  every entity ID are untouched. The fallback adds no new price entities.
+- **Complete days win.** A day with ≥ 90 points replaces the stored day; a
+  partial day only fills a day that is still empty.
+- **Self-healing refresh.** While the primary is down, the hourly :40 trigger
+  refreshes from the fallback, so tomorrow's prices are still picked up after
+  the day-ahead auction is published around 13:00.
+- **Guards.** 60-second cooldown, in-progress flag, and a 32 kB response
+  buffer (the fallback answers with ~14 kB for three days at 15-minute
+  resolution).
+
+#### Payload differences handled by the parser
+
+| | Primary (Energy-Charts) | Fallback (spot.56k.guru) |
+|---|---|---|
+| Price unit | €/MWh — divided by 1000 | €/kWh — **not** divided by 1000 |
+| Timestamps | `unix_seconds` array | ISO-8601 UTC, converted with a timezone-independent UTC→epoch routine (DST-proof) |
+| Coverage | one day per request | yesterday + today + tomorrow in one response |
+
+The fee/VAT multipliers are applied identically on both paths, so a fallback
+value is bit-for-bit the same number the primary would have produced for the
+same raw price.
+
+#### Verified
+
+- `esphome config` passes on ESPHome 2026.9.1 (and 2026.11.2) — no schema or
+  YAML errors, baseline and patched side by side.
+- The parser was validated against a live fallback response: 288 entries →
+  exactly 96 points per local day (00:00–23:45), and the computed day averages
+  match the API's own `avg_yesterday` / `avg` / `avg_tomorrow` values to
+  five decimals, which confirms both the UTC→local routing and the €/kWh unit.
+- The area codes `SI`, `AT`, `DE-LU`, `HR` and `FI` were confirmed to
+  work on the fallback with the same names Energy-Charts uses.
+
 ## v1.4.1 — 2026-10-11
 
 ### ESP32 framework optimization (binary size + IRAM reclaim)
