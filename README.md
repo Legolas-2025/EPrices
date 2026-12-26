@@ -25,6 +25,13 @@ Assistant automations are required for any core functionality.
 - **Auto-retry logic** — up to 26 HTTP fetch attempts per day for today and up to
   12 scheduled attempts plus 30-minute self-heal for tomorrow, with a **120-second
   stuck-fetch watchdog** that unblocks retries after TCP-level stalls
+- **Automatic fallback source** — if the primary Energy-Charts API is unreachable
+  (it can return HTTP 503 for days around holidays), the device automatically
+  switches to the `spot.56k.guru` ENTSO-E mirror and keeps publishing prices.
+  The primary always wins whenever it is reachable
+- **Correct "tomorrow" anchor** — the Tomorrow current/next sensors resolve
+  "the same local time tomorrow" with an offset-verified calculation instead
+  of `mktime()`, so they stay correct on both DST transition nights
 - **Force buttons always fetch from API** — "Force Today's Update" and "Force
   Tomorrow's Update" clear the NVS cache before fetching, guaranteeing a real
   HTTP call regardless of what is stored locally
@@ -186,6 +193,89 @@ For the full list see the [Energy-Charts API documentation](https://api.energy-c
 | 23:15 | Last-chance tomorrow attempt |
 | Worker loop (every 10 s) | Self-heal: if no tomorrow data and last attempt was >30 min ago, re-arm fetch automatically until 23:50 (not counted against the 12 scheduled attempts; disabled after a manual clear) |
 | Manual button press | Force immediate fetch for today or tomorrow |
+| Hourly :40 (only while the primary API is down) | Refresh today + tomorrow from the fallback source |
+
+### Fallback price source
+
+The primary price API (Energy-Charts) can be unreachable for long stretches —
+it has been observed returning **HTTP 503 for several days** over holidays.
+When that happens a device without a fallback ends up with **no price data at
+all**, and every Home Assistant automation that depends on it silently stops
+working.
+
+EPrices therefore has an automatic **failover** to a second source:
+
+```text
+https://spot.56k.guru/api/v2/hass?currency=EUR&area=<bidding zone>
+```
+
+**Rules**
+
+- The fallback is consulted **only after the primary failed** — with a non-2xx
+  status, an empty body, or nothing parsable. Whenever the primary is
+  reachable, its data is used and the fallback is not called.
+- The fallback answers with **yesterday + today + tomorrow in one response**,
+  at the same 15-minute resolution (96 points per day).
+- Entries are routed into the existing price vectors by **local calendar day**,
+  so the recompute, NVS save and sensor path are completely unchanged. The
+  fallback adds no new price entities.
+- A **complete** day (≥ 90 points) replaces the stored day; a **partial** day
+  only fills a day that is still empty, so a half-published day never
+  overwrites a good one.
+- While the primary is known to be down, an **hourly refresh at :40** keeps
+  the data current and picks up tomorrow's prices once the day-ahead auction
+  has been published around 13:00.
+- A 60-second cooldown prevents hammering the fallback endpoint, and the
+  existing retry machinery keeps working exactly as before.
+
+**Differences from the primary payload** — the parser handles both:
+
+| | Primary (Energy-Charts) | Fallback (spot.56k.guru) |
+|---|---|---|
+| Price unit | €/MWh | €/kWh (no division by 1000) |
+| Timestamp | `unix_seconds` array | ISO-8601 UTC `"2026-12-26T14:15:00.000Z"` |
+| Payload | one day per request | yesterday + today + tomorrow in one response |
+
+The `area` parameter uses the **same bidding-zone codes** as Energy-Charts
+(`SI`, `AT`, `DE-LU`, `HR`, `FI`, …), so it defaults to your existing
+`eprices_country_bzn` value.
+
+**Configuration** — three optional substitutions in `eprices.yaml`, no new
+secret is required:
+
+| Substitution | Default | Meaning |
+|---|---|---|
+| `fallback_enabled_value` | `"true"` | `"true"` / `"false"` — switch the fallback off |
+| `fallback_area_value` | `"auto"` | `"auto"` = same zone as the primary, or an explicit code such as `"SI"` |
+| `fallback_currency_value` | `"EUR"` | Currency of the returned prices |
+
+Each of them can be pointed at your `secrets.yaml` instead if you prefer to
+keep secrets in one place.
+
+### "Tomorrow current price" — how the anchor is resolved
+
+`Tomorrow Current Price`, `Tomorrow Next Price`, `Tomorrow Current Hourly
+Price` and `Tomorrow Next Hourly Price` answer the question *"what will this
+slot cost at the same local time tomorrow?"*.
+
+The anchor is **not** simply "now + 24 h" — that breaks on DST nights. The
+device therefore:
+
+1. reads the current local wall clock with `localtime_r()`,
+2. derives the UTC offset that is actually in effect,
+3. computes the target wall-clock time one calendar day later,
+4. converts it back to an epoch, and
+5. **verifies the result** by converting that epoch through `localtime_r()`
+   again and checking that it lands on exactly the requested local time.
+
+Three candidate offsets are tried (the current one and ±1 h) so that both
+DST transitions are covered, and the candidate that round-trips is used. If
+the requested local time does not exist at all (the spring-forward gap), the
+anchor falls back to the clock-jump moment.
+
+The whole computation runs once per 15-minute tick in the `update_tomorrow_anchor`
+script and is stored in the `tomorrow_anchor_ts` global, so all four sensors
+and the `Tomorrow Current Price Status` always agree with each other.
 
 ### Stuck-fetch watchdog
 
@@ -321,6 +411,8 @@ time. Hourly averages use a 25-slot sequential hour-block model, so both
 | Tomorrow Data Date | `sensor.eprices_tomorrow_data_date` | Date of currently stored tomorrow data |
 | Today Entry Count | `sensor.eprices_today_entry_count` | Number of price points stored for today |
 | Tomorrow Entry Count | `sensor.eprices_tomorrow_entry_count` | Number of price points stored for tomorrow |
+| Fallback Status | `sensor.eprices_fallback_status` | `Idle` / `OK (today 96 / tmr 96)` / `Fallback HTTP error 503` / `No usable data` |
+| Fallback Fetch Attempts | `sensor.eprices_fallback_fetch_attempts` | Number of fallback fetches performed since boot |
 | Today NVS Status | `sensor.eprices_today_nvs_status` | NVS load/store result for today |
 | Tomorrow NVS Status | `sensor.eprices_tomorrow_nvs_status` | NVS load/store result for tomorrow |
 | Today Last API Fetch Time | `sensor.eprices_today_last_api_fetch_time` | Timestamp of last successful HTTP fetch for today; `Never` if NVS only |
